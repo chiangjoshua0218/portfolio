@@ -1,4 +1,4 @@
-const VERSION = '3.5.22';
+const VERSION = '3.5.23';
 const IS_GITHUB_PAGES = location.hostname.endsWith('github.io');
 
 // ─── 常數設定 ───────────────────────────────────────────────────────────────
@@ -1196,7 +1196,7 @@ function saveHoldingsEdit(pid) {
     const isEtfEl  = document.querySelector(`#holdings-list-${pid} [data-id="${h.id}"][data-field="isEtf"]`);
     if (nameVal) h.name = nameVal;
     if (catEl)   h.category = catEl.value;
-    if (qtyEl)   h.qty  = parseFloat(qtyEl.value) || h.qty;
+    if (qtyEl)   { const qv = parseFloat(qtyEl.value); if (!isNaN(qv)) h.qty = qv; }
     if (priceEl) {
       const mp = parseFloat(priceEl.value) || null;
       h.manualPrice = mp;
@@ -1656,7 +1656,11 @@ async function fetchTWStockPrice(holding) {
     const markets = knownMarket ? [knownMarket] : ['tse', 'otc'];
     for (const mkt of markets) {
       try {
-        const res = await fetch(`${CF_WORKER_URL}/?symbol=${symbol}&market=${mkt}&_=${Date.now()}`, { cache: 'no-store' });
+        let res = await fetch(`${CF_WORKER_URL}/?symbol=${symbol}&market=${mkt}&_=${Date.now()}`, { cache: 'no-store' });
+        if (res.status === 502 || res.status === 520) {
+          await new Promise(r => setTimeout(r, 1500));
+          res = await fetch(`${CF_WORKER_URL}/?symbol=${symbol}&market=${mkt}&_=${Date.now()}`, { cache: 'no-store' });
+        }
         if (!res.ok) continue;
         const data  = await res.json();
         const item  = data?.msgArray?.[0];
@@ -2002,35 +2006,20 @@ function onTargetEditChange(pid) {
   if (barEl) barEl.className = 'tcard-sum' + (sum === 100 ? ' perfect' : sum > 100 ? ' over' : '');
 }
 
-// ─── 渲染：資產配置圓餅圖（aggregate ALL profiles）──────────────────────────
-function renderChart() {
-  const allHoldings = profiles.flatMap(p => p.holdings);
-  const totals = { tw_stock: 0, us_stock: 0, cash: 0, bond: 0, crypto: 0 };
-  allHoldings.forEach(h => {
-    totals[h.category] = (totals[h.category] || 0) + getHoldingValueTWD(h);
-  });
-
-  const total   = Object.values(totals).reduce((a, b) => a + b, 0);
-  const entries = Object.entries(totals).filter(([, v]) => v > 0);
-  const labels  = entries.map(([k]) => CATEGORY_LABELS[k]);
-  const data    = entries.map(([, v]) => v);
-  const colors  = entries.map(([k]) => CATEGORY_COLORS[k]);
-
-  const ctx = document.getElementById('allocationChart').getContext('2d');
-  if (chart) chart.destroy();
-
+// ─── 共用：甜甜圈圖 + 圖例渲染（總覽版與 per-profile 版共用）──────────────────
+function renderDoughnutChart(ctx, legendEl, entries, labelMap, colorMap, emptyMsg) {
   if (entries.length === 0) {
-    document.getElementById('chart-legend').innerHTML = '';
-    return;
+    if (legendEl) legendEl.innerHTML = emptyMsg || '';
+    return null;
   }
-
-  chart = new Chart(ctx, {
+  const total = entries.reduce((s, [, v]) => s + v, 0);
+  const newChart = new Chart(ctx, {
     type: 'doughnut',
     data: {
-      labels,
+      labels: entries.map(([k]) => labelMap[k]),
       datasets: [{
-        data,
-        backgroundColor: colors,
+        data:            entries.map(([, v]) => v),
+        backgroundColor: entries.map(([k]) => colorMap[k]),
         borderColor:     '#f3f1ee',
         borderWidth:     3,
         hoverOffset:     6,
@@ -2048,28 +2037,36 @@ function renderChart() {
           cornerRadius: 8,
           padding: 10,
           callbacks: {
-            label: ctx => {
-              const pct = total > 0 ? (ctx.raw / total * 100).toFixed(1) : 0;
-              return ` ${formatTWD(ctx.raw)} (${pct}%)`;
-            }
+            label: ctx => ` ${formatTWD(ctx.raw)} (${total > 0 ? (ctx.raw / total * 100).toFixed(1) : 0}%)`
           }
         }
       }
     }
   });
-
-  const legendHtml = entries.map(([k, v]) => {
-    const pct = total > 0 ? (v / total * 100).toFixed(1) : '0.0';
-    return `
+  if (legendEl) {
+    legendEl.innerHTML = entries.map(([k, v]) => `
       <div class="legend-item">
-        <div class="legend-left">
-          <div class="legend-dot" style="background:${CATEGORY_COLORS[k]}"></div>
-          <span>${CATEGORY_LABELS[k]}</span>
-        </div>
-        <span class="legend-pct">${pct}%</span>
-      </div>`;
-  }).join('');
-  document.getElementById('chart-legend').innerHTML = legendHtml;
+        <div class="legend-left"><div class="legend-dot" style="background:${colorMap[k]}"></div><span>${labelMap[k]}</span></div>
+        <span class="legend-pct">${total > 0 ? (v / total * 100).toFixed(1) : '0.0'}%</span>
+      </div>`).join('');
+  }
+  return newChart;
+}
+
+// ─── 渲染：資產配置圓餅圖（aggregate ALL profiles）──────────────────────────
+function renderChart() {
+  const allHoldings = profiles.flatMap(p => p.holdings);
+  const totals = { tw_stock: 0, us_stock: 0, cash: 0, bond: 0, crypto: 0 };
+  allHoldings.forEach(h => {
+    totals[h.category] = (totals[h.category] || 0) + getHoldingValueTWD(h);
+  });
+
+  const entries = Object.entries(totals).filter(([, v]) => v > 0);
+
+  const ctx = document.getElementById('allocationChart').getContext('2d');
+  if (chart) chart.destroy();
+
+  chart = renderDoughnutChart(ctx, document.getElementById('chart-legend'), entries, CATEGORY_LABELS, CATEGORY_COLORS, '');
 }
 
 // ─── 渲染：股票類型圓餅圖（ETF vs 個股）─────────────────────────────────────
@@ -2086,7 +2083,6 @@ function renderStockTypeChart() {
     }
   });
 
-  const total   = Object.values(totals).reduce((a, b) => a + b, 0);
   const entries = Object.entries(totals).filter(([, v]) => v > 0);
   const legendEl = document.getElementById('stock-type-legend');
 
@@ -2094,58 +2090,8 @@ function renderStockTypeChart() {
   if (!ctx) return;
   if (stockTypeChart) stockTypeChart.destroy();
 
-  if (entries.length === 0) {
-    if (legendEl) legendEl.innerHTML = '<div style="color:#94a3b8;font-size:0.85rem;text-align:center;padding:1rem">台股/美股尚無資料</div>';
-    return;
-  }
-
-  stockTypeChart = new Chart(ctx, {
-    type: 'doughnut',
-    data: {
-      labels: entries.map(([k]) => STOCK_TYPE_LABELS[k]),
-      datasets: [{
-        data:            entries.map(([, v]) => v),
-        backgroundColor: entries.map(([k]) => STOCK_TYPE_COLORS[k]),
-        borderColor:     '#f3f1ee',
-        borderWidth:     3,
-        hoverOffset:     6,
-      }]
-    },
-    options: {
-      responsive: true,
-      cutout: '66%',
-      plugins: {
-        legend: { display: false },
-        tooltip: {
-          backgroundColor: 'rgba(28,28,30,0.85)',
-          titleColor: '#fff',
-          bodyColor: '#e5e5ea',
-          cornerRadius: 8,
-          padding: 10,
-          callbacks: {
-            label: ctx => {
-              const pct = total > 0 ? (ctx.raw / total * 100).toFixed(1) : 0;
-              return ` ${formatTWD(ctx.raw)} (${pct}%)`;
-            }
-          }
-        }
-      }
-    }
-  });
-
-  if (legendEl) {
-    legendEl.innerHTML = entries.map(([k, v]) => {
-      const pct = total > 0 ? (v / total * 100).toFixed(1) : '0.0';
-      return `
-        <div class="legend-item">
-          <div class="legend-left">
-            <div class="legend-dot" style="background:${STOCK_TYPE_COLORS[k]}"></div>
-            <span>${STOCK_TYPE_LABELS[k]}</span>
-          </div>
-          <span class="legend-pct">${pct}%</span>
-        </div>`;
-    }).join('');
-  }
+  const emptyMsg = '<div style="color:#94a3b8;font-size:0.85rem;text-align:center;padding:1rem">台股/美股尚無資料</div>';
+  stockTypeChart = renderDoughnutChart(ctx, legendEl, entries, STOCK_TYPE_LABELS, STOCK_TYPE_COLORS, emptyMsg);
 }
 
 function switchChartTab(tab) {
@@ -2166,43 +2112,11 @@ function renderProfileChart(pid) {
 
   const totals = { tw_stock: 0, us_stock: 0, cash: 0, bond: 0, crypto: 0, real_estate: 0 };
   p.holdings.forEach(h => { totals[h.category] = (totals[h.category] || 0) + getHoldingValueTWD(h); });
-  const total   = Object.values(totals).reduce((a, b) => a + b, 0);
   const entries = Object.entries(totals).filter(([, v]) => v > 0);
 
   if (profileCharts[pid]) { profileCharts[pid].destroy(); }
 
-  if (entries.length === 0) {
-    document.getElementById(`profile-chart-legend-${pid}`).innerHTML = '';
-    return;
-  }
-
-  profileCharts[pid] = new Chart(canvas.getContext('2d'), {
-    type: 'doughnut',
-    data: {
-      labels:   entries.map(([k]) => CATEGORY_LABELS[k]),
-      datasets: [{ data: entries.map(([, v]) => v), backgroundColor: entries.map(([k]) => CATEGORY_COLORS[k]), borderColor: '#f3f1ee', borderWidth: 3, hoverOffset: 6 }]
-    },
-    options: {
-      responsive: true, cutout: '66%',
-      plugins: {
-        legend: { display: false },
-        tooltip: {
-          backgroundColor: 'rgba(28,28,30,0.85)',
-          titleColor: '#fff',
-          bodyColor: '#e5e5ea',
-          cornerRadius: 8,
-          padding: 10,
-          callbacks: { label: ctx => ` ${formatTWD(ctx.raw)} (${total > 0 ? (ctx.raw / total * 100).toFixed(1) : 0}%)` }
-        }
-      }
-    }
-  });
-
-  document.getElementById(`profile-chart-legend-${pid}`).innerHTML = entries.map(([k, v]) => `
-    <div class="legend-item">
-      <div class="legend-left"><div class="legend-dot" style="background:${CATEGORY_COLORS[k]}"></div><span>${CATEGORY_LABELS[k]}</span></div>
-      <span class="legend-pct">${total > 0 ? (v / total * 100).toFixed(1) : '0.0'}%</span>
-    </div>`).join('');
+  profileCharts[pid] = renderDoughnutChart(canvas.getContext('2d'), document.getElementById(`profile-chart-legend-${pid}`), entries, CATEGORY_LABELS, CATEGORY_COLORS, '');
 }
 
 // ─── Per-profile 股票類型圓餅圖 ───────────────────────────────────────────────
@@ -2223,53 +2137,13 @@ function renderProfileStockTypeChart(pid) {
     }
   });
 
-  const total   = Object.values(totals).reduce((a, b) => a + b, 0);
   const entries = Object.entries(totals).filter(([, v]) => v > 0);
   const legendEl = document.getElementById(`profile-stocktype-legend-${pid}`);
 
   if (profileStockTypeCharts[pid]) profileStockTypeCharts[pid].destroy();
 
-  if (entries.length === 0) {
-    if (legendEl) legendEl.innerHTML = '<div style="color:#94a3b8;font-size:0.85rem;text-align:center;padding:1rem">台股/美股尚無資料</div>';
-    return;
-  }
-
-  profileStockTypeCharts[pid] = new Chart(canvas.getContext('2d'), {
-    type: 'doughnut',
-    data: {
-      labels: entries.map(([k]) => STOCK_TYPE_LABELS[k]),
-      datasets: [{
-        data:            entries.map(([, v]) => v),
-        backgroundColor: entries.map(([k]) => STOCK_TYPE_COLORS[k]),
-        borderColor:     '#f3f1ee',
-        borderWidth:     3,
-        hoverOffset:     6,
-      }]
-    },
-    options: {
-      responsive: true,
-      cutout: '66%',
-      plugins: {
-        legend: { display: false },
-        tooltip: {
-          backgroundColor: 'rgba(28,28,30,0.85)',
-          titleColor: '#fff',
-          bodyColor: '#e5e5ea',
-          cornerRadius: 8,
-          padding: 10,
-          callbacks: { label: ctx => ` ${formatTWD(ctx.raw)} (${total > 0 ? (ctx.raw / total * 100).toFixed(1) : 0}%)` }
-        }
-      }
-    }
-  });
-
-  if (legendEl) {
-    legendEl.innerHTML = entries.map(([k, v]) => `
-      <div class="legend-item">
-        <div class="legend-left"><div class="legend-dot" style="background:${STOCK_TYPE_COLORS[k]}"></div><span>${STOCK_TYPE_LABELS[k]}</span></div>
-        <span class="legend-pct">${total > 0 ? (v / total * 100).toFixed(1) : '0.0'}%</span>
-      </div>`).join('');
-  }
+  const emptyMsg = '<div style="color:#94a3b8;font-size:0.85rem;text-align:center;padding:1rem">台股/美股尚無資料</div>';
+  profileStockTypeCharts[pid] = renderDoughnutChart(canvas.getContext('2d'), legendEl, entries, STOCK_TYPE_LABELS, STOCK_TYPE_COLORS, emptyMsg);
 }
 
 function switchProfileChartTab(pid, tab) {
@@ -2470,7 +2344,8 @@ function escHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 // ─── 卡片折疊 ────────────────────────────────────────────────────────────────
